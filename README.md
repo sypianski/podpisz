@@ -25,6 +25,15 @@ Logowanie przez mObywatel wymaga ręcznego potwierdzenia w aplikacji na telefoni
 Sesja przeglądarki leży w katalogu `profile/` (wykluczonym z gita; zawiera ciasteczka
 gov.pl, więc nigdy go nie commituj).
 
+## Bezpieczeństwo
+
+Przeglądarka startuje z portem debugowania CDP (`--remote-debugging-port`,
+nasłuch tylko na 127.0.0.1), a narzędzie dołącza się do niej przez ten port.
+Port nie ma uwierzytelniania: **każdy lokalny proces (i użytkownik) może
+sterować tą przeglądarką, w tym zalogowaną sesją gov.pl.** Używaj na własnej
+maszynie, nie na współdzielonym serwerze; po podpisaniu zamknij przeglądarkę.
+Katalog profilu ma uprawnienia 0700.
+
 ## Uwaga
 
 Narzędzie automatyzuje zewnętrzną stronę, która może się zmienić. Selektory w

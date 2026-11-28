@@ -137,12 +137,13 @@ def _steam_appid() -> int | None:
 
 def _skrypt_chromium() -> None:
     CHROMIUM_PROFIL.mkdir(parents=True, exist_ok=True)
+    CHROMIUM_PROFIL.chmod(0o700)  # profil trzyma sesję gov.pl
     CHROMIUM_SKRYPT.parent.mkdir(parents=True, exist_ok=True)
     CHROMIUM_SKRYPT.write_text(
         "#!/usr/bin/env bash\n"
         "# Chromium do podpisu (podpisz). Skrót Steam wskazuje ten plik.\n"
         f"exec flatpak run {CHROMIUM_APP} --user-data-dir={CHROMIUM_PROFIL} "
-        f"--remote-debugging-port={CDP_PORT} --no-first-run --no-default-browser-check \"$@\"\n")
+        f"--remote-debugging-address=127.0.0.1 --remote-debugging-port={CDP_PORT} --no-first-run --no-default-browser-check \"$@\"\n")
     CHROMIUM_SKRYPT.chmod(0o755)
 
 
@@ -221,8 +222,10 @@ def _launch_chrome() -> None:
     """Uruchamia Google Chrome z CDP i dedykowanym profilem (katalog profile/ w repo)."""
     profile = Path(__file__).resolve().parents[2] / "profile"
     profile.mkdir(exist_ok=True)
+    profile.chmod(0o700)  # profil trzyma sesję gov.pl
     subprocess.Popen([
         CHROME_BIN,
+        "--remote-debugging-address=127.0.0.1",
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={profile}",
         "--no-first-run",
