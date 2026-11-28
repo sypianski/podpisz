@@ -1,0 +1,7 @@
+profile/
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+dist/
+*.preview.png
