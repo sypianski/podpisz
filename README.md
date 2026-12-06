@@ -18,8 +18,20 @@ Wymagania: Python ≥ 3.11; macOS (Google Chrome) albo Linux (Chromium, np. flat
 
 ```bash
 podpisz pismo.pdf          # podpisuje i zapisuje podpisany PDF
+podpisz a.pdf b.pdf c.pdf  # do 5 plików naraz: jeden upload, jeden kod QR
+podpisz pismo.pdf --tylko-stempel   # tylko ustaw stempel i zatrzymaj się (bez podpisu)
 podpisz --help             # położenie pola podpisu (--x/--y w mm) i pozostałe opcje
 ```
+
+**Kilka plików (do 5).** podpis.gov.pl przyjmuje do 5 plików w jednej sesji
+(≤ 25 MB łącznie). Narzędzie wgrywa je jednym uploadem, ustawia stempel w każdym
+(po kolei, w osobnym podglądzie; pozycję zatwierdzasz „Zapisz”), a jeden skan QR
+w mObywatelu podpisuje wszystkie. Każdy plik pobiera się osobno jako
+`<nazwa>_podpisany.pdf`. Więcej niż 5 plików kończy się błędem.
+
+**Pozycja stempla** jest wykrywana z PDF-a: kotwicą jest formuła
+`/dokument podpisany elektronicznie/` pod nazwiskiem, a stempel trafia w środek
+pustego pola między pożegnaniem a nazwiskiem. Bez kotwicy — `--x/--y`.
 
 Logowanie przez mObywatel wymaga ręcznego potwierdzenia w aplikacji na telefonie.
 Sesja przeglądarki leży w katalogu `profile/` (wykluczonym z gita; zawiera ciasteczka

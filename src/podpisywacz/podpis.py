@@ -152,8 +152,41 @@ def _mm_to_frac(x_mm: float, y_mm: float) -> tuple[float, float]:
     return x_mm / A4_W_MM, y_mm / A4_H_MM
 
 
+MAX_PLIKOW = 5  # podpis.gov.pl: do 5 plików w jednej sesji (≤ 25 MB łącznie)
+
+
+def _lista_pdf(pdf_paths) -> list[Path]:
+    pdfs = [Path(pdf_paths)] if isinstance(pdf_paths, (str, Path)) else [Path(x) for x in pdf_paths]
+    if not pdfs:
+        raise ValueError("Nie podano żadnego PDF.")
+    if len(pdfs) > MAX_PLIKOW:
+        raise ValueError(
+            f"podpis.gov.pl przyjmuje najwyżej {MAX_PLIKOW} plików w jednej sesji, "
+            f"podano {len(pdfs)}. Podziel na paczki po {MAX_PLIKOW}.")
+    nazwy = [x.name for x in pdfs]
+    if len(set(nazwy)) != len(nazwy):
+        raise ValueError(f"Powtarzające się nazwy plików: {nazwy} — strona rozróżnia pliki po nazwie.")
+    return pdfs
+
+
+def _ustaw_dump(dump_dir: Path | None, wyczysc: bool) -> None:
+    global _DUMP_DIR, _DUMP_SEQ
+    if dump_dir is None:
+        return
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    if wyczysc:
+        # stare zrzuty z wyższymi numerami mieszały się z nowym przebiegiem
+        for f in dump_dir.glob("[0-9][0-9]-*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    _DUMP_DIR, _DUMP_SEQ = dump_dir, 0
+    print(f"Instrumentacja: zrzuty → {dump_dir}")
+
+
 def sign(
-    pdf_path: Path,
+    pdf_paths,
     ctx: BrowserContext,
     sign_x_mm: float | None = None,
     sign_y_mm: float | None = None,
@@ -164,24 +197,24 @@ def sign(
     open_result: bool = True,
     stop_after_stamp: bool = False,
     confirm_stamp: bool = True,
-) -> Path | None:
+) -> list[Path] | None:
     """
-    Wgrywa PDF, ustawia podpis i czeka na zatwierdzenie w mObywatelu.
-    Zwraca ścieżkę do pobranego podpisanego pliku.
+    Wgrywa 1–5 PDF-ów JEDNYM uploadem, ustawia stempel w polu podpisu każdego
+    z nich, po jednym skanie QR pobiera podpisane pliki. Zwraca listę ścieżek
+    podpisanych plików (w kolejności wejścia).
 
-    sign_x_mm / sign_y_mm = None → auto-wykrywanie pola podpisu z PDF.
-    confirm_stamp=True (domyślnie) → po auto-ustawieniu stempla czeka aż
-    użytkownik sam kliknie „Zapisz" (może wpierw poprawić pozycję), potem
-    prowadzi dalej. confirm_stamp=False (--auto) → klika „Zapisz" sam.
-    stop_after_stamp=True → zatrzymaj się na podglądzie zaraz po ustawieniu
-    stempla (bez „Zapisz"/„Podpisz"); NIE zamyka karty, zwraca None.
+    sign_x_mm / sign_y_mm = None → auto-wykrywanie pola podpisu z każdego PDF.
+    confirm_stamp=True (domyślnie) → po auto-ustawieniu stempla w KAŻDYM pliku
+    czeka, aż użytkownik sam kliknie „Zapisz” (może wpierw poprawić pozycję).
+    confirm_stamp=False (--auto) → klika „Zapisz” sam.
+    stop_after_stamp=True → ustawia stemple i zatrzymuje się w edytorze
+    ostatniego pliku (bez „Podpisz”); NIE zamyka karty, zwraca None.
+    out_path — tylko przy jednym pliku.
     """
-    global _DUMP_DIR, _DUMP_SEQ
-    if dump_dir is not None:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        _DUMP_DIR = dump_dir
-        _DUMP_SEQ = 0
-        print(f"Instrumentacja: zrzuty → {dump_dir}")
+    pdfs = _lista_pdf(pdf_paths)
+    if out_path is not None and len(pdfs) > 1:
+        raise ValueError("--out działa tylko dla jednego pliku.")
+    _ustaw_dump(dump_dir, wyczysc=True)
     _remember_user_app()
     page = _new_page_background(ctx)
     try:
@@ -189,33 +222,31 @@ def sign(
     except Exception:
         pass
     _guard_focus("po otwarciu karty")
-    print("Wgrywam plik…")
-    signed_pdf = _upload_and_sign(
-        page, pdf_path, sign_x_mm, sign_y_mm, preview_path, auto_place,
+    print(f"Wgrywam {len(pdfs)} plik(i/ów)…" if len(pdfs) > 1 else "Wgrywam plik…")
+    signed = _upload_and_sign(
+        page, pdfs, sign_x_mm, sign_y_mm, preview_path, auto_place,
         out_path=out_path, open_result=open_result,
         stop_after_stamp=stop_after_stamp, confirm_stamp=confirm_stamp,
     )
     if stop_after_stamp:
         return None  # zostaw kartę otwartą na podglądzie
     page.close()
-    return signed_pdf
+    return signed
 
 
 def resume(
-    pdf_path: Path,
+    pdf_paths,
     ctx: BrowserContext,
     dump_dir: Path | None = None,
     out_path: Path | None = None,
     open_result: bool = True,
-) -> Path:
+) -> list[Path]:
     """`--wznow`: dołącza do JUŻ otwartej strony podpisu (/ui/wp/<sesja>/preview
     z widocznym „Podpisz"), po „Zapisz" w edytorze stempla, i dokańcza flow
     (Podpisz → mObywatel → QR → pobranie). Ratunek, gdy pierwotny przebieg padł
-    albo utknął po bramce."""
-    global _DUMP_DIR, _DUMP_SEQ
-    if dump_dir is not None:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        _DUMP_DIR, _DUMP_SEQ = dump_dir, 0
+    albo utknął po bramce. Te same pliki (1–5) co w przebiegu pierwotnym."""
+    pdfs = _lista_pdf(pdf_paths)
+    _ustaw_dump(dump_dir, wyczysc=False)
     page = None
     for pg in ctx.pages:
         if re.search(r"/ui/wp/[a-z0-9]+/preview$", _live_url(pg)) and _sign_button_ready(pg):
@@ -227,7 +258,8 @@ def resume(
         )
     print(f"Wznawiam na: {_live_url(page)}")
     _close_klauzula(page)
-    return _finish_from_sign_page(page, pdf_path, out_path, open_result)
+    _check_listed(page, pdfs)
+    return _finish_from_sign_page(page, pdfs, [out_path] if out_path else None, open_result)
 
 
 def _wait_logged_in(page: Page) -> None:
@@ -318,7 +350,7 @@ def _is_login_page(page: Page) -> bool:
 
 def _upload_and_sign(
     page: Page,
-    pdf_path: Path,
+    pdfs: list[Path],
     sign_x_mm: float | None,
     sign_y_mm: float | None,
     preview_path: Path | None,
@@ -327,30 +359,29 @@ def _upload_and_sign(
     open_result: bool = True,
     stop_after_stamp: bool = False,
     confirm_stamp: bool = True,
-) -> Path | None:
+) -> list[Path] | None:
+    global _USER_APP
     # Krok 1: upewnij się, że jesteśmy na stronie uploadu podpis.gov.pl
     if "podpis.gov.pl" not in page.url:
         try:
             page.goto(URL_START, wait_until="networkidle", timeout=30_000)
         except Exception:
             pass
-    try:
-        page.wait_for_load_state("networkidle", timeout=10_000)
-    except Exception:
-        pass
+    _wait_idle(page)
 
-    # Krok 2: wgraj plik — input jest ukryty (ng-hide), ale Playwright go obsługuje
+    # Krok 2: wgraj pliki — input (ukryty, ng-hide, `multiple`) obsługuje Playwright.
+    # Wszystkie pliki JEDNYM set_input_files — strona przyjmuje do 5 na sesję.
     file_input = page.locator("input[type='file']").first
-    file_input.set_input_files(str(pdf_path), timeout=15_000)
-    print("✓ Plik wgrany.")
+    file_input.set_input_files([str(x) for x in pdfs], timeout=15_000)
+    print("✓ Plik wgrany." if len(pdfs) == 1 else f"✓ Wgrane pliki: {', '.join(x.name for x in pdfs)}")
     _guard_focus("po uploadzie")
-    time.sleep(1)
+    _pause(page, 1 + 0.5 * len(pdfs))
     _close_klauzula(page)
     _dump(page, "upload")
 
-    # Krok 3: „Dalej" → strona stempla (/preview/pdf/{id}). Po uploadzie przycisk
-    # bywa renderowany z opóźnieniem — czekamy na niego (poll), a jak nie przyjdzie,
-    # przerywamy zamiast brnąć bez wejścia w edytor (kończyło się timeoutem #signature).
+    # Krok 3: „Dalej" → strona podpisu z listą dokumentów (/preview); dawniej przy
+    # jednym pliku od razu edytor (/preview/pdf/{id}). Po uploadzie przycisk bywa
+    # renderowany z opóźnieniem — czekamy na niego, a jak nie przyjdzie, przerywamy.
     if "/preview/pdf/" not in page.url:
         if not _click_button_wait(
             page, ["Dalej", "Kontynuuj", "Next"], label="Dalej", timeout_s=40
@@ -360,116 +391,164 @@ def _upload_and_sign(
                 "mógł się nie przetworzyć. Przerywam — nic nie podpisano."
             )
         _wait_idle(page)
-        time.sleep(1)
+        _pause(page, 1)
         _close_klauzula(page)
 
-    # Krok 4: upewnij się, że jesteśmy na edytorze pozycji stempla.
-    # Zwykle „Dalej" prowadzi wprost na /preview/pdf/. Gdyby jednak wylądować
-    # na stronie podpisu (/preview bez /pdf/), otwórz edytor „Pokaż podgląd".
-    if "/preview/pdf/" not in page.url:
-        _click_button_wait(
-            page, ["Pokaż podgląd dokumentu", "Pokaż podgląd"],
-            label="Pokaż podgląd", timeout_s=20,
-        )
-        try:
-            page.wait_for_url("**/preview/pdf/**", timeout=15_000)
-        except Exception:
-            pass
-        _wait_idle(page)
-    _close_klauzula(page)
-    _dump(page, "stamp-page")
-
-    # Strażnik: musimy być w edytorze stempla. Jeśli nie — przerywamy jasno,
-    # zamiast czekać 30 s na nieistniejący #signature i wywalać się tracebackiem.
-    if not _editor_present(page):
-        raise RuntimeError(
-            "Nie wszedłem w edytor pozycji stempla (URL: "
-            f"{page.url}). Strona po wgraniu wyglądała inaczej niż zwykle. "
-            "Przerywam — nic nie podpisano."
-        )
-
-    # Krok 5: ustaw stempel (auto-drag albo ręcznie przez dialog)
-    # Auto-pozycja: gdy nie podano --x/--y, wykryj pole podpisu z PDF wraz ze
-    # STRONĄ (dla pism wielostronicowych podpis jest na ostatniej). Edytor jest
-    # paginowany — `_place_stamp` nawiguje na właściwą stronę i tam ustawia stempel.
-    target_page = 1
-    if auto_place and (sign_x_mm is None or sign_y_mm is None):
-        det = _detect_signature_field(pdf_path)
-        if det:
-            sign_x_mm, sign_y_mm, target_page, total_pages = det
-            print(
-                f"  Pole podpisu wykryte z PDF: ({sign_x_mm:.0f} mm, {sign_y_mm:.0f} mm), "
-                f"strona {target_page}/{total_pages}"
-            )
-        else:
-            print("  (auto-pozycja: nie wykryto kotwicy — używam domyślnej pozycji)")
-    if sign_x_mm is None:
-        sign_x_mm = SIGN_X_MM_DEFAULT
-    if sign_y_mm is None:
-        sign_y_mm = SIGN_Y_MM_DEFAULT
-    _place_stamp(page, sign_x_mm, sign_y_mm, auto_place, target_page=target_page)
-    _guard_focus("po ustawieniu stempla")
-    _dump(page, "stamp-placed")
-
-    if stop_after_stamp:
-        _close_klauzula(page)  # czysty widok do oceny
-        print("\n⏸  STOP na podglądzie — stempel ustawiony, NIE podpisuję.")
-        print("   Oceń pozycję w oknie Chrome. Karta zostaje otwarta.")
-        return None
-
-    # Krok 6: przejście na stronę podpisu (/preview, bez /pdf/). ŻADNEGO go_back.
-    _close_klauzula(page)
-    if confirm_stamp:
-        # BRAMKA POTWIERDZENIA: user ogląda auto-pozycję, ew. sam przesuwa stempel,
-        # i sam klika „Zapisz". Zamiast wykrywać samo „zejście z /preview/pdf"
-        # (co race'owało, gdy user wracał do edytora), czekamy na STAN DOCELOWY:
-        # widoczny przycisk „Podpisz" na stronie podpisu. Odporne na to, że user
-        # w międzyczasie skacze między edytorem a stroną podpisu.
-        # Fokus dopiero TU — człowiek ma ocenić pozycję stempla w oknie Chrome.
-        # Wcześniej (upload, „Dalej", auto-drag) przeglądarka pracuje w tle.
-        global _USER_APP
-        _USER_APP = None  # od teraz Chrome ma fokus — człowiek działa w oknie
-        _activate_chrome()
-        try:
-            page.bring_to_front()
-        except Exception:
-            pass
-        print(f"  [fokus] aktywacja Chrome (bramka) {time.strftime('%H:%M:%S')}")
-        print("\n⏸  Stempel ustawiony automatycznie. Sprawdź/popraw pozycję w Chrome,")
-        print("   a gdy będzie OK — kliknij „Zapisz” i NIE ruszaj już przeglądarki.")
-        print("   Czekam aż pojawi się strona podpisu… (do 30 min)")
-        if not _wait_for_sign_page(page, timeout_s=1800):
-            # Bramka wygasła bez „Zapisz" — NIE lecimy dalej (inaczej klikalibyśmy
-            # w próżnię i dobili do timeoutu QR). Czysty stop.
+    # Krok 4–6 dla KAŻDEGO pliku: edytor stempla (/preview/pdf/{id}, osobny id
+    # per plik) → stempel → „Zapisz” (człowiek albo --auto) → powrót do listy.
+    n = len(pdfs)
+    for i, pdf in enumerate(pdfs, 1):
+        etyk = f"[{i}/{n}] {pdf.name}: " if n > 1 else ""
+        _open_editor(page, pdf.name, pierwszy=(i == 1))
+        _dump(page, f"stamp-page-{i}" if n > 1 else "stamp-page")
+        if not _editor_present(page):
             raise RuntimeError(
-                "Nie doszedłem na stronę podpisu — albo nie kliknąłeś „Zapisz” "
-                "w oknie Chrome (czekałem do 30 min), albo edytor stempla się nie "
-                "ustawił. Przerywam — nic nie podpisano."
+                f"{etyk}nie wszedłem w edytor pozycji stempla (URL: {page.url}). "
+                "Strona wyglądała inaczej niż zwykle. Przerywam — nic nie podpisano."
             )
+        x_mm, y_mm, target_page = sign_x_mm, sign_y_mm, 1
+        pw, ph = A4_W_MM, A4_H_MM
+        if auto_place and (x_mm is None or y_mm is None):
+            det = _detect_signature_field(pdf)
+            if det:
+                x_mm, y_mm, target_page, total_pages = det
+                pw, ph = _pdf_page_mm(pdf, target_page)
+                print(f"  {etyk}pole podpisu z PDF: ({x_mm:.0f} mm, {y_mm:.0f} mm), "
+                      f"strona {target_page}/{total_pages}")
+            else:
+                print(f"  {etyk}(auto-pozycja: nie wykryto kotwicy — domyślna pozycja)")
+        if x_mm is None:
+            x_mm = SIGN_X_MM_DEFAULT
+        if y_mm is None:
+            y_mm = SIGN_Y_MM_DEFAULT
+        _place_stamp(page, x_mm, y_mm, auto_place, target_page=target_page,
+                     page_w_mm=pw, page_h_mm=ph)
+        _guard_focus("po ustawieniu stempla")
+        _dump(page, f"stamp-placed-{i}" if n > 1 else "stamp-placed")
+        if preview_path is not None and i == 1:
+            try:
+                page.screenshot(path=str(preview_path))
+            except Exception:
+                pass
+
+        if stop_after_stamp:
+            if i < n:
+                # zapisz pozycję (to tylko wizualizacja, nic nie podpisuje) i dalej
+                _click_button(page, ["Zapisz"], label="Zapisz")
+                if not _wait_for_sign_page(page, timeout_s=30, must_leave_editor=False):
+                    raise RuntimeError(f"{etyk}po „Zapisz” nie wróciłem do listy dokumentów.")
+                continue
+            _close_klauzula(page)  # czysty widok do oceny
+            print("\n⏸  STOP na podglądzie — " + ("stemple ustawione" if n > 1 else "stempel ustawiony")
+                  + ", NIE podpisuję.")
+            if n > 1:
+                print("   Edytor ostatniego pliku zostaje otwarty; pozostałe zapisane —")
+                print("   „Anuluj” wraca do listy, „Pokaż podgląd dokumentu” pokaże każdy.")
+            print("   Oceń pozycję w oknie Chrome. Karta zostaje otwarta.")
+            return None
+
+        _close_klauzula(page)
+        if confirm_stamp:
+            # BRAMKA POTWIERDZENIA (dla każdego pliku): user ogląda auto-pozycję,
+            # ew. sam przesuwa stempel i sam klika „Zapisz”. Czekamy na STAN
+            # DOCELOWY: zniknięcie edytora i widoczny „Podpisz” na liście.
+            # Fokus dopiero TU — wcześniej przeglądarka pracuje w tle.
+            _USER_APP = None  # od teraz Chrome ma fokus — człowiek działa w oknie
+            _activate_chrome()
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            print(f"  [fokus] aktywacja Chrome (bramka) {time.strftime('%H:%M:%S')}")
+            print(f"\n⏸  {etyk}stempel ustawiony automatycznie. Sprawdź/popraw pozycję w Chrome,")
+            if i < n:
+                print("   a gdy będzie OK — kliknij „Zapisz”. Potem sam otworzę następny plik.")
+            else:
+                print("   a gdy będzie OK — kliknij „Zapisz” i NIE ruszaj już przeglądarki.")
+            print("   Czekam… (do 30 min)")
+            if not _wait_for_sign_page(page, timeout_s=1800):
+                raise RuntimeError(
+                    f"{etyk}nie wróciłem na stronę podpisu — albo nie kliknąłeś „Zapisz” "
+                    "w oknie Chrome (czekałem do 30 min), albo edytor stempla się nie "
+                    "ustawił. Przerywam — nic nie podpisano."
+                )
+        else:
+            # tryb --auto: klikamy „Zapisz" sami, potem czekamy na stronę podpisu
+            _click_button(page, ["Zapisz", "Save", "Zatwierdź"], label="Zapisz")
+            _wait_for_sign_page(page, timeout_s=30, must_leave_editor=False)
+        _wait_idle(page)
+        _close_klauzula(page)
+
+    _check_listed(page, pdfs)
+    outs = [out_path] if out_path is not None else None
+    return _finish_from_sign_page(page, pdfs, outs, open_result)
+
+
+def _open_editor(page: Page, name: str, pierwszy: bool = False) -> None:
+    """Z listy dokumentów (/preview) otwiera edytor stempla pliku `name`
+    (przycisk „Pokaż podgląd dokumentu <nazwa>”). Każdy plik ma własny
+    edytor /preview/pdf/{id}; po „Zapisz” strona wraca do listy."""
+    if pierwszy and "/preview/pdf/" in _live_url(page):
+        return  # stary wariant: „Dalej” prowadzi wprost do edytora (jeden plik)
+    btn = page.get_by_role("button", name=f"Pokaż podgląd dokumentu {name}", exact=True)
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            if btn.count() and btn.first.is_visible():
+                btn.first.click()
+                break
+        except Exception:
+            pass
+        _pause(page, 0.5)
     else:
-        # tryb --auto: klikamy „Zapisz" sami, potem czekamy na stronę podpisu
-        _click_button(page, ["Zapisz", "Save", "Zatwierdź"], label="Zapisz")
-        _wait_for_sign_page(page, timeout_s=30, must_leave_editor=False)
+        # zapas: jedyny plik — pierwszy przycisk podglądu
+        if not _click_button_wait(page, ["Pokaż podgląd dokumentu", "Pokaż podgląd"],
+                                  label=f"Pokaż podgląd ({name})", timeout_s=10):
+            raise RuntimeError(f"Nie znalazłem podglądu dokumentu {name} na liście.")
+    try:
+        page.wait_for_url("**/preview/pdf/**", timeout=15_000)
+    except Exception:
+        pass
     _wait_idle(page)
+    try:
+        page.locator("#signature").first.wait_for(state="visible", timeout=10_000)
+    except Exception:
+        pass
+    _pause(page, 0.8)
     _close_klauzula(page)
-    return _finish_from_sign_page(page, pdf_path, out_path, open_result)
+
+
+def _check_listed(page: Page, pdfs: list[Path]) -> None:
+    """Sprawdza, że na liście do podpisu są wszystkie pliki (i tylko one)."""
+    try:
+        nazwy = page.evaluate(
+            "() => [...document.querySelectorAll('button[aria-label^=\"Pokaż podgląd dokumentu \"]')]"
+            ".map(b => b.getAttribute('aria-label').slice('Pokaż podgląd dokumentu '.length))")
+    except Exception:
+        return
+    if not nazwy:
+        return  # inny układ strony — nie blokujemy
+    brak = [x.name for x in pdfs if x.name not in nazwy]
+    obce = [nm for nm in nazwy if nm not in {x.name for x in pdfs}]
+    if brak or obce:
+        raise RuntimeError(
+            f"Lista dokumentów na stronie nie zgadza się z plikami: brak {brak}, "
+            f"nadmiarowe {obce}. Przerywam — nic nie podpisano.")
+    print(f"  ✓ Na liście do podpisu: {len(nazwy)} plik(i/ów).")
 
 
 def _finish_from_sign_page(
-    page: Page, pdf_path: Path, out_path: Path | None, open_result: bool
-) -> Path:
+    page: Page, pdfs: list[Path], out_paths: list[Path] | None, open_result: bool
+) -> list[Path]:
     """Kroki 7–10: od strony podpisu (/preview, widoczny „Podpisz") do pobrania
-    podpisanego pliku. Wydzielone, żeby `--wznow` mogło dołączyć do już otwartej
+    podpisanych plików. Wydzielone, żeby `--wznow` mogło dołączyć do już otwartej
     strony podpisu, gdy pierwotny przebieg padł po „Zapisz"."""
     _dump(page, "sign-page")
 
     # Krok 7: „Podpisz" → strona wyboru metody podpisu (/signature/select)
     if not _click_button(page, ["Podpisz", "Zatwierdź i podpisz", "Sign"], label="Podpisz"):
         print("  ! Nie znalazłem przycisku 'Podpisz' — sprawdź ekran przeglądarki.")
-    try:
-        page.wait_for_load_state("networkidle", timeout=15_000)
-    except Exception:
-        pass
+    _wait_idle(page, timeout=15_000)
     print(f"  URL po Podpisz: {page.url}")
     _dump(page, "after-podpisz")
 
@@ -477,14 +556,14 @@ def _finish_from_sign_page(
     _choose_mobywatel(page)
     _dump(page, "mobywatel-qr")
 
-    # Krok 9: użytkownik skanuje QR z ekranu Chrome i zatwierdza w aplikacji.
-    # Drugi i ostatni moment, w którym okno ma przejąć fokus.
+    # Krok 9: użytkownik skanuje QR (JEDEN dla wszystkich plików) i zatwierdza.
     _activate_chrome()
     try:
         page.bring_to_front()
     except Exception:
         pass
-    print("\n>>> ZESKANUJ kod QR w oknie Chrome aplikacją mObywatel,")
+    ile = f" (jeden kod podpisuje wszystkie {len(pdfs)} pliki)" if len(pdfs) > 1 else ""
+    print(f"\n>>> ZESKANUJ kod QR w oknie Chrome aplikacją mObywatel{ile},")
     print("    potem w aplikacji wybierz „Udostępnij dane”. (czekam do 6 minut)")
     if not _wait_for_mobywatel(page, timeout_s=360):
         raise RuntimeError(
@@ -492,8 +571,8 @@ def _finish_from_sign_page(
             "i zrzuty w katalogu --dump."
         )
 
-    # Krok 10: pobierz podpisany plik (i otwórz do akceptacji)
-    return _download_signed(page, pdf_path, out_path=out_path, open_result=open_result)
+    # Krok 10: pobierz podpisane pliki (i otwórz do akceptacji)
+    return _download_signed(page, pdfs, out_paths=out_paths, open_result=open_result)
 
 
 def _choose_mobywatel(page: Page) -> None:
@@ -538,7 +617,7 @@ def _choose_mobywatel(page: Page) -> None:
             except Exception:
                 continue
         _wait_idle(page, timeout=2_000)
-        time.sleep(1)
+        _pause(page, 1)
 
     print("  ! Nie kliknąłem kafla „Aplikacja mObywatel” — sprawdź ekran przeglądarki.")
     # Diagnostyka: wypisz widoczne klikalne elementy, żeby dobrać selektor.
@@ -628,8 +707,9 @@ def _wait_for_sign_page(
 
 
 def _place_stamp(
-    page: Page, x_mm: float, y_mm: float, auto_place: bool, target_page: int = 1
-) -> None:
+    page: Page, x_mm: float, y_mm: float, auto_place: bool, target_page: int = 1,
+    page_w_mm: float = A4_W_MM, page_h_mm: float = A4_H_MM,
+) -> tuple[float, float] | None:
     """Ustawia dragowalny stempel `#signature` na stronie `target_page`.
     auto_place=True → programowy drag; inaczej natywny dialog i ręczny drag."""
     stamp = page.locator("#signature")
@@ -645,9 +725,10 @@ def _place_stamp(
             pass
         print("PODGLĄD otwarty w Chrome — przeciągnij stempel, potem kliknij OK.")
         _macos_dialog("Ustaw stempel podpisu w Chrome,\npotem kliknij OK tutaj.", title="podpisz")
-        return
+        return None
 
-    _auto_drag_stamp(page, x_mm, y_mm, target_page=target_page)
+    return _auto_drag_stamp(page, x_mm, y_mm, target_page=target_page,
+                            page_w_mm=page_w_mm, page_h_mm=page_h_mm)
 
 
 def _goto_editor_page(page: Page, target_page: int) -> None:
@@ -660,7 +741,7 @@ def _goto_editor_page(page: Page, target_page: int) -> None:
         if inp.is_visible(timeout=2_000):
             inp.fill(str(target_page))
             inp.press("Enter")
-            time.sleep(1.2)
+            _pause(page, 1.2)
             print(f"  Edytor → strona {target_page}")
             return
     except Exception:
@@ -669,7 +750,7 @@ def _goto_editor_page(page: Page, target_page: int) -> None:
         btn = page.locator("button[aria-label*='ostatniej strony']").first
         if btn.is_visible(timeout=2_000):
             btn.click()
-            time.sleep(1.2)
+            _pause(page, 1.2)
             print("  Edytor → ostatnia strona (fallback)")
     except Exception:
         pass
@@ -686,7 +767,7 @@ def _current_canvas_rect(page: Page) -> dict | None:
             ".filter(c=>c.width>50); const c=cs[cs.length-1];"
             " if(c) c.scrollIntoView({block:'start'}); }"
         )
-        time.sleep(0.8)
+        _pause(page, 0.8)
         return page.evaluate(
             "() => { const cs=[...document.querySelectorAll('canvas')]"
             ".filter(c=>c.width>50); const c=cs[cs.length-1]; if(!c) return null;"
@@ -697,195 +778,229 @@ def _current_canvas_rect(page: Page) -> dict | None:
         return None
 
 
-def _auto_drag_stamp(page: Page, x_mm: float, y_mm: float, target_page: int = 1) -> None:
-    """Przeciąga `#signature` tak, by jego środek trafił w (x_mm, y_mm) liczone
-    od lewego górnego rogu strony `target_page`. Edytor jest paginowany
-    (ng2-pdf-viewer): najpierw nawigujemy na właściwą stronę, przewijamy jej
-    canvas w pełni do widoku, potem mapujemy współrzędne na jego prostokąt.
-    CDK reaguje na zdarzenia myszy — ustawienie `transform` przez JS nie
-    zaktualizowałoby modelu i „Zapisz" by go nie zachował."""
+_GEOM_JS = """() => {
+  const s = document.querySelector('#signature');
+  const b = document.querySelector('.signature-container.boundary') || document.querySelector('.boundary');
+  if (!s || !b) return null;
+  const sr = s.getBoundingClientRect(), br = b.getBoundingClientRect();
+  return {sx: sr.x, sy: sr.y, sw: sr.width, sh: sr.height,
+          bx: br.x, by: br.y, bw: br.width, bh: br.height, vh: innerHeight};
+}"""
+
+# Wolny pas u góry widoku (pasek gov.pl bywa przyklejony) i u dołu
+_GORA_PX = 80
+_DOL_PX = 10
+
+
+def _stamp_geom(page: Page) -> dict | None:
+    """Prostokąty stempla i strony (`.boundary` = strona PDF) w układzie widoku."""
+    try:
+        return page.evaluate(_GEOM_JS)
+    except Exception:
+        return None
+
+
+def _stamp_mm(g: dict, page_w_mm: float = A4_W_MM, page_h_mm: float = A4_H_MM) -> tuple[float, float]:
+    """Środek stempla w mm od lewego górnego rogu strony — z MODELU edytora
+    (pozycja względem `.boundary`), czyli tak, jak gov.pl naniesie go na PDF."""
+    return ((g["sx"] - g["bx"] + g["sw"] / 2) / g["bw"] * page_w_mm,
+            (g["sy"] - g["by"] + g["sh"] / 2) / g["bh"] * page_h_mm)
+
+
+def _auto_drag_stamp(
+    page: Page, x_mm: float, y_mm: float, target_page: int = 1,
+    page_w_mm: float = A4_W_MM, page_h_mm: float = A4_H_MM,
+) -> tuple[float, float] | None:
+    """Przeciąga `#signature` tak, by jego środek trafił w (x_mm, y_mm) od
+    lewego górnego rogu strony `target_page`. Zwraca końcową pozycję (mm)
+    odczytaną z edytora.
+
+    CDK reaguje tylko na zdarzenia myszy (ustawienie `transform` z JS nie
+    zmienia modelu, „Zapisz” by go nie zachował), a mysz nie wyjedzie poza
+    widok. Dlatego: gesty płynne (krok ~15 px), cel poza widokiem → gest do
+    krawędzi widoku, przewinięcie okna, kolejny gest. Pętla kończy się, gdy
+    pozycja z MODELU (stempel względem strony) jest ≤ 1,5 mm od celu.
+
+    Historia: kazus 23.10.2026 — stary dociąg mini-krokami
+    przewijał stronę górną krawędzią do widoku i ciągnął mysz do celu leżącego
+    pod dolną krawędzią okna; stempel stawał na krawędzi ekranu, ~38 mm za
+    wysoko. Chwyt: 75 % wysokości stempla — w środku hit-test łapie obrazek
+    i CDK nie startuje dragu (odkrycie 18.09.2026, Chrome 152)."""
     _goto_editor_page(page, target_page)
     _close_banners(page)
-    rect = _current_canvas_rect(page)
-    stamp = page.locator("#signature").first
-    sb = stamp.bounding_box()
-    if not rect or not sb:
-        print("  ! Brak wymiarów strony/stempla — pomijam auto-drag (przesuń ręcznie).")
-        return
-
-    hw, hh = sb["width"] / 2, sb["height"] / 2
-    # KLUCZOWE (odkrycie 18.09.2026, Chrome 152): start dragu w środku stempla
-    # (50% wysokości) nie działa — IMG child stempla (~Y=12-92px w rect 104px)
-    # przechwytuje hit-test i CDK nie odpala drag. Test wykazał że DRAG DZIAŁA
-    # od ~70% wysokości w dół. Używamy 75% jako bezpiecznej wartości.
-    grip_offset_y = sb["height"] * 0.75
-
-    # Niski ekran (Steam Deck: viewport ~693 px przy stronie ~1100 px): pole
-    # podpisu leży poza widokiem, a mysz nie wyjedzie poza viewport — drag
-    # utykał 252 px od celu (4.11.2026). Dlatego przeciągamy płynnymi gestami
-    # (jeden gest = jedno wciśnięcie, ruch co ~15 px), a gdy cel jest poza
-    # ekranem — do krawędzi widoku, przewijamy i kończymy drugim gestem.
-    # Ustawienie `transform` przez JS nie wchodzi w grę (model CDK, zob. wyżej).
-    def _cel() -> tuple[float, float] | None:
-        r = page.evaluate(
-            "() => { const cs=[...document.querySelectorAll('canvas')]"
-            ".filter(c=>c.width>50); const c=cs[cs.length-1]; if(!c) return null;"
-            " const r=c.getBoundingClientRect(); return {x:r.x, y:r.y, w:r.width, h:r.height}; }")
-        if not r:
+    _current_canvas_rect(page)  # strona w widoku
+    tfx, tfy = x_mm / page_w_mm, y_mm / page_h_mm
+    err_mm = 1e9
+    for _krok in range(14):
+        g = _stamp_geom(page)
+        if not g:
+            print("  ! Brak stempla/strony w edytorze — pomijam auto-drag (przesuń ręcznie).")
             return None
-        cx = r["x"] + (x_mm / A4_W_MM) * r["w"]
-        cy = r["y"] + (y_mm / A4_H_MM) * r["h"]
-        return (min(max(cx, r["x"] + hw), r["x"] + r["w"] - hw),
-                min(max(cy, r["y"] + hh), r["y"] + r["h"] - hh))
-
-    vh = page.evaluate("() => innerHeight")
-    margines = hh + 10
-    for _gest in range(4):
-        cel, cur = _cel(), stamp.bounding_box()
-        if not cel or not cur:
+        cx_mm, cy_mm = _stamp_mm(g, page_w_mm, page_h_mm)
+        err_mm = ((cx_mm - x_mm) ** 2 + (cy_mm - y_mm) ** 2) ** 0.5
+        if err_mm <= 1.5:
             break
-        if cur["y"] < 0 or cur["y"] + cur["height"] > vh:
-            page.evaluate(f"window.scrollBy(0, {cur['y'] + hh - vh / 2})")
-            time.sleep(0.4)
+        sw, sh, vh = g["sw"], g["sh"], g["vh"]
+        gora, dol = _GORA_PX, vh - _DOL_PX
+        # stempel (całość) poza bezpiecznym pasem widoku → przewiń, by był na środku
+        if g["sy"] < gora or g["sy"] + sh > dol:
+            page.evaluate(f"window.scrollBy(0, {g['sy'] + sh / 2 - (gora + dol) / 2})")
+            _pause(page, 0.4)
             continue
-        sx, sy = cur["x"] + hw, cur["y"] + grip_offset_y
-        tx = cel[0]
-        ty = cel[1] - hh + grip_offset_y  # chwyt jest niżej niż środek
-        ty_widok = min(max(ty, margines), vh - margines)
-        dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
-        if dist < 8:
-            break
-        page.mouse.move(sx, sy)
-        time.sleep(0.1)
+        # docelowy środek stempla w układzie widoku (CDK i tak trzyma go w stronie)
+        tcx = g["bx"] + min(max(tfx * g["bw"], sw / 2), g["bw"] - sw / 2)
+        tcy = g["by"] + min(max(tfy * g["bh"], sh / 2), g["bh"] - sh / 2)
+        dx = tcx - (g["sx"] + sw / 2)
+        dy = tcy - (g["sy"] + sh / 2)
+        # pionowo tylko tyle, by stempel został w bezpiecznym pasie widoku
+        dy_ok = min(max(dy, gora - g["sy"]), dol - (g["sy"] + sh))
+        gx, gy = g["sx"] + sw / 2, g["sy"] + sh * 0.75
+        ex, ey = gx + dx, gy + dy_ok
+        page.mouse.move(gx, gy)
+        _pause(page, 0.1)
         page.mouse.down()
-        time.sleep(0.1)
-        page.mouse.move(tx, ty_widok,
-                        steps=max(5, int(((tx - sx) ** 2 + (ty_widok - sy) ** 2) ** 0.5 / 15)))
+        _pause(page, 0.1)
+        page.mouse.move(ex, ey, steps=max(5, int(((ex - gx) ** 2 + (ey - gy) ** 2) ** 0.5 / 15)))
         page.mouse.up()
-        time.sleep(0.3)
-        if ty_widok != ty:  # cel poza ekranem: przewiń, by stempel był na środku
-            page.evaluate(f"window.scrollBy(0, {ty_widok - vh / 2})")
-            time.sleep(0.4)
-    final = stamp.bounding_box() or {}
-    cel = _cel() or (0, 0)
-    err = ((final.get("x", 0) + hw - cel[0]) ** 2 + (final.get("y", 0) + hh - cel[1]) ** 2) ** 0.5
-    if err <= 40:
-        print(f"✓ Stempel przeciągnięty do ({x_mm:.0f} mm, {y_mm:.0f} mm), strona {target_page}.")
-        time.sleep(0.5)
-        return
-    print(f"  Płynny drag chybił o {err:.0f}px — dociągam mini-krokami.")
-    rect = _current_canvas_rect(page) or rect
-    target_cx = rect["x"] + (x_mm / A4_W_MM) * rect["w"]
-    target_cy = rect["y"] + (y_mm / A4_H_MM) * rect["h"]
-    target_cx = min(max(target_cx, rect["x"] + hw), rect["x"] + rect["w"] - hw)
-    target_cy = min(max(target_cy, rect["y"] + hh), rect["y"] + rect["h"] - hh)
-
-    # ITERACYJNY DRAG W MINI-KROKACH: kluczowa naprawa (18.09.2026, Chrome 152).
-    # Chrome 152 wprowadził change w pointer event dispatch — jeśli mysz w trakcie
-    # dragu opuszcza obszar `#signature`, pointermove events lądują na elemencie
-    # pod nią (textLayer PDF, boundary), NIE na stemplu. CDK traci drag i zostawia
-    # transform bez zmiany. Rozwiązanie: przesuwaj stempel po ~80px (mniej niż jego
-    # wysokość ~104px), z pauzą między mini-dragami. Po każdym mini-dragu odczytuj
-    # nowy bounding_box — stempel się przesunął, więc następny drag zaczyna z nowej
-    # pozycji. Reprodukowalne odkrycie: krótki drag 100px zawsze działa;
-    # długi drag jednorazowo (500px) nie ruszał stempla.
-    max_step_px = 80.0
-    for cycle in range(30):  # zabezpieczenie: max 30 cykli (2400px max drag)
-        cur = stamp.bounding_box()
-        if not cur:
-            break
-        cur_cx = cur["x"] + hw
-        cur_cy = cur["y"] + grip_offset_y  # NIE środek — hit-test w środku (50%) leci na IMG child
-        dx = target_cx - cur_cx
-        dy = target_cy - cur_cy
-        dist = (dx * dx + dy * dy) ** 0.5
-        if dist < 8:
-            break
-        if dist > max_step_px:
-            step_dx = dx * max_step_px / dist
-            step_dy = dy * max_step_px / dist
-        else:
-            step_dx, step_dy = dx, dy
-        page.mouse.move(cur_cx, cur_cy)
-        time.sleep(0.1)
-        page.mouse.down()
-        time.sleep(0.1)
-        micro = 5  # jak sprawdzone: 5 kroków po ~16px dla 80px = 100% skuteczność
-        for i in range(1, micro + 1):
-            page.mouse.move(cur_cx + step_dx * i / micro,
-                            cur_cy + step_dy * i / micro)
-            time.sleep(0.05)
-        page.mouse.up()
-        time.sleep(0.3)
-    # Weryfikacja końcowa
-    final = stamp.bounding_box() or {}
-    fcx = final.get("x", 0) + hw
-    fcy = final.get("y", 0) + hh
-    err = ((fcx - target_cx) ** 2 + (fcy - target_cy) ** 2) ** 0.5
-    if err > 40:
-        print(f"  ⚠ Stempel odchylenie od celu: {err:.0f}px "
-              f"(cel {target_cx:.0f},{target_cy:.0f}; aktualnie {fcx:.0f},{fcy:.0f})")
-    print(f"✓ Stempel auto-przeciągnięty do ({x_mm:.0f} mm, {y_mm:.0f} mm), strona {target_page}.")
-    time.sleep(0.5)
+        _pause(page, 0.3)
+        if abs(dy_ok - dy) > 1:
+            # cel dalej niż widok: przewiń o resztę, ale tak, by stempel nie uciekł z pasa
+            g2 = _stamp_geom(page) or g
+            if dy > 0:
+                przesun = min(dy - dy_ok, g2["sy"] - gora)
+            else:
+                przesun = max(dy - dy_ok, g2["sy"] + sh - dol)
+            page.evaluate(f"window.scrollBy(0, {przesun})")
+            _pause(page, 0.4)
+    g = _stamp_geom(page)
+    if not g:
+        return None
+    cx_mm, cy_mm = _stamp_mm(g, page_w_mm, page_h_mm)
+    err_mm = ((cx_mm - x_mm) ** 2 + (cy_mm - y_mm) ** 2) ** 0.5
+    if err_mm > 3.0:
+        print(f"  ⚠ Stempel {err_mm:.0f} mm od celu: jest ({cx_mm:.0f}, {cy_mm:.0f}) mm, "
+              f"cel ({x_mm:.0f}, {y_mm:.0f}) mm — popraw ręcznie.")
+    else:
+        print(f"✓ Stempel ustawiony: ({cx_mm:.0f} mm, {cy_mm:.0f} mm), strona {target_page} "
+              f"(cel {x_mm:.0f}, {y_mm:.0f}; odchyłka {err_mm:.1f} mm).")
+    # pokaż człowiekowi stempel na środku widoku
+    try:
+        page.evaluate(f"window.scrollBy(0, {g['sy'] + g['sh'] / 2 - g['vh'] / 2})")
+    except Exception:
+        pass
+    return cx_mm, cy_mm
 
 
-def _detect_signature_field(pdf_path: Path) -> tuple[float, float, int, int] | None:
-    """Wykrywa środek pola podpisu w PDF przez kotwicę
-    „/dokument podpisany elektronicznie/" (generator pism zwykle ją wstawia gdy
-    `podpis-elektroniczny: true`). Zwraca (x_mm, y_mm, strona_1based,
-    liczba_stron) — współrzędne od lewego górnego rogu tej strony (ostatnia
-    z kotwicą; podpis pism wielostronicowych jest na końcu). None gdy brak
-    kotwicy/pdftotext.
+# Formuła pod nazwiskiem, którą generator pism wstawia przy podpisie elektronicznym
+# (warianty pl/en/it).
+_FORMULA_RE = re.compile(
+    r"/\s*(dokument\s+podpisany\s+elektronicznie|signed\s+electronically|"
+    r"firmato\s+elettronicamente)\s*/", re.I)
+# Wysokość pola podpisu w generatorze pism (pole 51,9 × 25,2 mm)
+POLE_H_MM = 25.2
 
-    Zarezerwowane pole (25,2 mm) leży NAD nazwiskiem, a formuła pod nim, więc
-    środek pola ≈ górna krawędź formuły − ~18 mm."""
+
+def _pdf_lines(pdf_path: Path) -> list[dict] | None:
+    """Strony PDF jako listy linii tekstu z `pdftotext -bbox` (współrzędne w pt,
+    od lewego górnego rogu). Strona: {"w", "h", "lines": [{"t", "x0", "y0", "x1", "y1"}]}."""
     try:
         out = subprocess.run(
             ["pdftotext", "-bbox", str(pdf_path), "-"],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, timeout=30,
         ).stdout
     except Exception as e:
         print(f"  (auto-pozycja: pdftotext nie zadziałał: {e})")
         return None
-
     word_re = re.compile(
-        r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>'
-    )
+        r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)</word>')
     page_re = re.compile(r'<page width="([\d.]+)" height="([\d.]+)">')
-
-    pages: list[list[tuple]] = []
-    cur: list[tuple] | None = None
+    pages: list[dict] = []
     for line in out.splitlines():
         pm = page_re.search(line)
         if pm:
-            cur = []
-            pages.append(cur)
+            pages.append({"w": float(pm.group(1)), "h": float(pm.group(2)), "words": []})
             continue
         wm = word_re.search(line)
-        if wm and cur is not None:
-            xmin, ymin, xmax, ymax = (float(wm.group(i)) for i in range(1, 5))
-            cur.append((wm.group(5), xmin, ymin, xmax, ymax))
+        if wm and pages:
+            x0, y0, x1, y1 = (float(wm.group(i)) for i in range(1, 5))
+            pages[-1]["words"].append((y0, x0, x1, y1, wm.group(5)))
+    for pg in pages:
+        lines: list[dict] = []
+        for y0, x0, x1, y1, t in sorted(pg.pop("words")):
+            ln = lines[-1] if lines else None
+            if ln and abs(ln["y0"] - y0) < 3.0:
+                ln["w"].append((x0, t))
+                ln["x0"], ln["x1"] = min(ln["x0"], x0), max(ln["x1"], x1)
+                ln["y1"] = max(ln["y1"], y1)
+            else:
+                lines.append({"w": [(x0, t)], "x0": x0, "y0": y0, "x1": x1, "y1": y1})
+        for ln in lines:
+            ln["t"] = " ".join(t for _x, t in sorted(ln.pop("w")))
+        pg["lines"] = lines
+    return pages
 
-    # od ostatniej strony: znajdź „elektronicznie" obok „podpisany" (formuła)
+
+def _detect_signature_field(pdf_path: Path) -> tuple[float, float, int, int] | None:
+    """Wykrywa środek pola podpisu w PDF (pismo z formułą podpisu elektronicznego). Zwraca (x_mm, y_mm,
+    strona_1based, liczba_stron) — środek pola od lewego górnego rogu strony.
+    None, gdy brak kotwicy albo pdftotext.
+
+    Geometria (generator pism, podpis elektroniczny):
+        pożegnanie („Z poważaniem”)
+        [puste pole podpisu 51,9 × 25,2 mm]
+        imię i nazwisko
+        /dokument podpisany elektronicznie/   ← kotwica
+
+    Środek pola = środek przerwy między dolną krawędzią pożegnania a górną
+    krawędzią nazwiska; poziomo — środek bloku nazwisko + formuła.
+    (Przyczyna „przestał trafiać”, 6.12.2026: dawna reguła „górna krawędź
+    formuły − 16 mm” sadzała stempel 26,5 mm wysokości ~6 mm za nisko, na
+    nazwisku, a x liczony tylko ze słów „podpisany elektronicznie/” przesuwał
+    go ~8 mm w prawo.)"""
+    pages = _pdf_lines(pdf_path)
+    if not pages:
+        return None
     total = len(pages)
     for pi in range(total - 1, -1, -1):
-        words = pages[pi]
-        elektr = [w for w in words if "elektronicznie" in w[0].lower()]
-        for (_t, exmin, eymin, exmax, eymax) in elektr:
-            podp = [w for w in words if "podpisany" in w[0].lower() and abs(w[2] - eymin) < 6]
-            if not podp:
-                continue
-            fx_min = min(exmin, podp[0][1])
-            fx_max = max(exmax, podp[0][3])
-            fy_top = min(eymin, podp[0][2])
-            x_mm = ((fx_min + fx_max) / 2.0) * PT2MM
-            # środek stempla w pustym polu MIĘDZY pożegnaniem a nazwiskiem;
-            # 23 mm nad górną krawędzią formuły (stempel ~26,5 mm wysoki, więc
-            # nieco wyżej niż geometryczny środek, by dolna krawędź nie nachodziła
-            # na nazwisko — dostrojone wizualnie)
-            y_mm = (fy_top * PT2MM) - 16.0  # było 23; przy 23mm stempel nachodził na "Z poważaniem" (18.09.2026)
-            return (x_mm, max(y_mm, 0.0), pi + 1, total)
+        lines = pages[pi]["lines"]
+        idx = [i for i, ln in enumerate(lines) if _FORMULA_RE.search(ln["t"])]
+        if not idx:
+            # zapas: stara heurystyka („podpisany” + „elektronicznie” w jednej linii)
+            idx = [i for i, ln in enumerate(lines)
+                   if "podpisany" in ln["t"].lower() and "elektronicznie" in ln["t"].lower()]
+        if not idx:
+            continue
+        f = lines[idx[-1]]
+        powyzej = [ln for ln in lines if ln["y1"] <= f["y0"] + 1.0 and ln is not f]
+        # nazwisko: najbliższa linia nad formułą (≤ 10 mm)
+        nazw = max(powyzej, key=lambda ln: ln["y0"], default=None)
+        if nazw is not None and f["y0"] - nazw["y1"] > 10.0 / PT2MM:
+            nazw = None
+        if nazw is not None:
+            x0, x1 = min(f["x0"], nazw["x0"]), max(f["x1"], nazw["x1"])
+            nad = [ln for ln in powyzej if ln["y1"] <= nazw["y0"] - 1.0]
+            pozeg = max(nad, key=lambda ln: ln["y1"], default=None)
+            gora_nazw = nazw["y0"]
+        else:
+            x0, x1, pozeg, gora_nazw = f["x0"], f["x1"], None, f["y0"]
+        x_mm = (x0 + x1) / 2.0 * PT2MM
+        gora_nazw_mm = gora_nazw * PT2MM
+        if pozeg is not None and 18.0 <= gora_nazw_mm - pozeg["y1"] * PT2MM <= 60.0:
+            y_mm = (pozeg["y1"] * PT2MM + gora_nazw_mm) / 2.0
+        else:
+            # brak pożegnania nad polem (np. na poprzedniej stronie) — pole
+            # o wysokości 25,2 mm leży tuż nad nazwiskiem
+            y_mm = gora_nazw_mm - POLE_H_MM / 2.0 - 1.0
+        return (x_mm, max(y_mm, 0.0), pi + 1, total)
     return None
+
+
+def _pdf_page_mm(pdf_path: Path, strona: int) -> tuple[float, float]:
+    """Wymiary strony `strona` w mm (domyślnie A4, gdy pdftotext zawiedzie)."""
+    pages = _pdf_lines(pdf_path) or []
+    if 1 <= strona <= len(pages):
+        return pages[strona - 1]["w"] * PT2MM, pages[strona - 1]["h"] * PT2MM
+    return A4_W_MM, A4_H_MM
 
 
 def _close_klauzula(page: Page) -> bool:
@@ -902,7 +1017,7 @@ def _close_klauzula(page: Page) -> bool:
             btn = page.locator(sel).first
             if btn.is_visible(timeout=1_200):
                 btn.click()
-                time.sleep(0.3)
+                _pause(page, 0.3)
                 return True
         except Exception:
             continue
@@ -923,12 +1038,12 @@ def _close_banners(page: Page) -> None:
                         btn = b
                         break
                 btn.click()
-                time.sleep(0.4)
+                _pause(page, 0.4)
                 print("  Zamknięto okienko cookie.")
                 break
         except Exception:
             pass
-        time.sleep(0.5)  # is_visible nie czeka mimo timeout
+        _pause(page, 0.5)  # is_visible nie czeka mimo timeout
     _close_klauzula(page)
 
 
@@ -952,7 +1067,7 @@ def _dismiss_rodo(page: Page) -> None:
             btn = page.locator(f"button:has-text('{label}')").first
             if btn.is_visible(timeout=1_500):
                 btn.click()
-                time.sleep(0.3)
+                _pause(page, 0.3)
                 return
         except Exception:
             continue
@@ -990,7 +1105,7 @@ def _click_button_wait(
                     return True
             except Exception:
                 continue
-        time.sleep(0.8)
+        _pause(page, 0.8)
     print(f"  ! Nie doczekałem przycisku {label or labels} ({timeout_s}s)")
     return False
 
@@ -1134,77 +1249,163 @@ def _find_download_button(page: Page, selectors: list[str], timeout_s: float = 2
     return None, None
 
 
+_ZNAK_RE = re.compile(r"\bJS\.\d{4}\.\d{3}\.\d+\b")
+
+
+def _odcisk(pdf: Path) -> tuple[str | None, str]:
+    """(znak JS z 1. strony albo None, początek tekstu 1. strony bez białych znaków)
+    — do sprawdzenia, że pobrany podpisany plik to ten sam dokument co źródło."""
+    try:
+        t = subprocess.run(["pdftotext", "-f", "1", "-l", "1", str(pdf), "-"],
+                           capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        t = ""
+    m = _ZNAK_RE.search(t)
+    return (m.group(0) if m else None), re.sub(r"\s+", "", t)
+
+
+def _pasuje(zrodlo: Path, podpisany: Path) -> bool | None:
+    """True/False = zgodny/niezgodny; None = nie da się ocenić (brak pdftotext/tekstu)."""
+    zn_z, t_z = _odcisk(zrodlo)
+    zn_p, t_p = _odcisk(podpisany)
+    if zn_z and zn_p:
+        return zn_z == zn_p
+    if t_z and t_p:
+        # wycinki z różnych miejsc strony (nagłówek pism jest wspólny — sam
+        # początek tekstu nie rozróżnia pism); stempel może wtrącić swój tekst
+        n = len(t_z)
+        wycinki = [t_z[k:k + 60] for k in (n // 5, n // 2, 4 * n // 5)] if n > 200 else [t_z]
+        return all(w in t_p for w in wycinki)
+    return None
+
+
+def _dopasuj(pdfs: list[Path], pobrane: list[tuple[str, Path]]) -> list[Path | None]:
+    """Przypisuje pobrane pliki (nazwa z aria-label, ścieżka) do źródeł: najpierw
+    po nazwie (o ile treść nie przeczy), potem po treści (znak JS / tekst)."""
+    wolne = list(pobrane)
+    wynik: list[Path | None] = []
+    for src in pdfs:
+        traf = next((pb for pb in wolne if pb[0] == src.name and _pasuje(src, pb[1]) is not False), None)
+        if traf is None:  # nazwa zmieniona przez stronę — po treści
+            traf = next((pb for pb in wolne if _pasuje(src, pb[1])), None)
+        if traf is not None:
+            wolne.remove(traf)
+        wynik.append(traf[1] if traf else None)
+    return wynik
+
+
 def _download_signed(
     page: Page,
-    original_pdf: Path,
-    out_path: Path | None = None,
+    pdfs: list[Path],
+    out_paths: list[Path] | None = None,
     open_result: bool = True,
-) -> Path:
-    """Pobiera podpisany plik ze strony „Podpisane dokumenty".
+) -> list[Path]:
+    """Pobiera podpisane pliki ze strony „Podpisane dokumenty” — KAŻDY osobno
+    przyciskiem ⤓ (`aria-label="Pobierz plik <nazwa>"`, czysty PDF). Zbiorczy
+    „Pobierz podpisane dokumenty” pakuje ZIP — omijamy.
 
-    Priorytet: przycisk pobrania POJEDYNCZEGO pliku (ikonka ⤓,
-    `aria-label="Pobierz plik <nazwa>"`) — daje czysty PDF. Zbiorczy przycisk
-    „Pobierz podpisane dokumenty" pakuje ZIP i bywa, że nie wyzwala eventu
-    download w oczekiwanym czasie."""
-    # Nazwa docelowa: <stem>_podpisany.pdf (gwarancja rozszerzenia .pdf)
-    if out_path is None:
-        out_path = original_pdf.with_name(original_pdf.stem + "_podpisany.pdf")
+    Nazwa wyniku: <stem>_podpisany.pdf obok źródła (albo out_paths przy jednym
+    pliku). Dopasowanie pliku do źródła: nazwa z aria-label, potwierdzona znakiem
+    JS (albo tekstem) z pierwszej strony przez pdftotext."""
+    if out_paths is None:
+        outs = [x.with_name(x.stem + "_podpisany.pdf") for x in pdfs]
     else:
-        out_path = Path(out_path)
-        if out_path.suffix.lower() != ".pdf":
-            out_path = out_path.with_suffix(".pdf")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+        outs = [Path(o) if Path(o).suffix.lower() == ".pdf" else Path(o).with_suffix(".pdf")
+                for o in out_paths]
+    for o in outs:
+        o.parent.mkdir(parents=True, exist_ok=True)
 
+    sel_plik = "button[aria-label^='Pobierz plik'], a[aria-label^='Pobierz plik']"
     selectors = [
-        "button[aria-label^='Pobierz plik'], a[aria-label^='Pobierz plik']",
+        sel_plik,
         "a[download]",
         "button:has-text('Pobierz podpisane dokumenty')",
         "button:has-text('Pobierz'), a:has-text('Pobierz')",
     ]
-    # Do 3 prób: link podsumowania jest jednorazowy (reload = utrata pliku),
-    # ale samo kliknięcie „Pobierz" można powtarzać. Zdarzało się (17.09.2026,
-    # UW 400.10), że save_as kończył się bez błędu plikiem 0-bajtowym — stąd
-    # twarda kontrola rozmiaru i ponowne kliknięcie zamiast ślepego zaufania.
-    for proba in range(1, 4):
-        # NAJPIERW czekamy aż przycisk się wyrenderuje, DOPIERO POTEM otwieramy
-        # expect_download. Kazus 22.10.2026 (pismo 29): URL …/podsumowanie/ zgadza
-        # się, zanim SPA narysuje przycisk; `is_visible()` nie czeka (timeout jest
-        # ignorowany), więc wszystkie selektory wypadały od razu, nic nie klikano,
-        # a expect_download wisiał 40 s do TimeoutError — przy liczniku strony
-        # „Pozostały czas to 15 sekund". Strona podsumowania jest jednorazowa.
-        sel, btn = _find_download_button(page, selectors, timeout_s=25)
-        if btn is None:
-            _dump(page, "no-download-button")
-            raise RuntimeError(
-                "Na stronie podsumowania nie pojawił się przycisk pobrania (25 s). "
-                "Plik może jeszcze być na stronie — NIE zamykaj karty; odzyskaj ręcznie "
-                "kliknięciem „Pobierz plik” albo skryptem z expect_download."
-            )
-        with page.expect_download(timeout=40_000) as dl_info:
-            btn.click()
-            print(f"  Pobieram przez: {sel}")
-        download = dl_info.value
-        blad = download.failure()
-        download.save_as(str(out_path))
-        rozmiar = out_path.stat().st_size if out_path.exists() else 0
-        if rozmiar > 0 and not blad:
-            break
-        print(f"  ! Próba {proba}: pobrany plik ma {rozmiar} B"
-              f"{f' (failure: {blad})' if blad else ''} — klikam ponownie.")
-        time.sleep(2)
-    else:
+    # NAJPIERW czekamy aż przyciski się wyrenderują, DOPIERO POTEM expect_download.
+    # Kazus 22.10.2026 (pismo 29): URL …/podsumowanie/ zgadza się, zanim SPA
+    # narysuje przycisk; `is_visible()` nie czeka. Strona podsumowania jest
+    # jednorazowa (licznik ~15 s) — reload = utrata plików.
+    sel, btn = _find_download_button(page, selectors, timeout_s=25)
+    if btn is None:
+        _dump(page, "no-download-button")
         raise RuntimeError(
-            f"Pobieranie podpisanego PDF nie powiodło się (plik pusty): {out_path}")
-    print(f"\n✓ Podpisany PDF: {out_path}  ({rozmiar} B)")
+            "Na stronie podsumowania nie pojawił się przycisk pobrania (25 s). "
+            "Pliki mogą jeszcze być na stronie — NIE zamykaj karty; odzyskaj ręcznie "
+            "kliknięciem „Pobierz plik” albo skryptem z expect_download."
+        )
+    # chwila na dorysowanie wszystkich wierszy (wiele plików)
+    if len(pdfs) > 1:
+        deadline = time.time() + 8
+        while time.time() < deadline and page.locator(sel_plik).count() < len(pdfs):
+            _pause(page, 0.3)
+
+    def _pobierz(przycisk, cel: Path, opis: str) -> int:
+        """Do 3 prób: zdarzało się (17.09.2026), że save_as dawał plik 0 B."""
+        for proba in range(1, 4):
+            with page.expect_download(timeout=40_000) as dl_info:
+                przycisk.click()
+                print(f"  Pobieram {opis}")
+            download = dl_info.value
+            blad = download.failure()
+            download.save_as(str(cel))
+            rozmiar = cel.stat().st_size if cel.exists() else 0
+            if rozmiar > 0 and not blad:
+                return rozmiar
+            print(f"  ! Próba {proba}: {cel.name} ma {rozmiar} B"
+                  f"{f' (failure: {blad})' if blad else ''} — klikam ponownie.")
+            _pause(page, 2)
+        raise RuntimeError(f"Pobieranie podpisanego PDF nie powiodło się (plik pusty): {cel}")
+
+    wyniki: list[Path] = []
+    if len(pdfs) == 1 and page.locator(sel_plik).count() <= 1:
+        rozmiar = _pobierz(btn, outs[0], f"przez: {sel}")
+        print(f"\n✓ Podpisany PDF: {outs[0]}  ({rozmiar} B)")
+        if _pasuje(pdfs[0], outs[0]) is False:
+            print(f"  ⚠ Treść pobranego pliku NIE zgadza się ze źródłem {pdfs[0].name} — sprawdź!")
+        wyniki = [outs[0]]
+    else:
+        # Najpierw ściągnij wszystko (strona jest jednorazowa), potem dopasuj.
+        tmp = outs[0].parent / f".podpisz-pobrane-{int(time.time())}"
+        tmp.mkdir(parents=True, exist_ok=True)
+        pobrane: list[tuple[str, Path]] = []
+        przyciski = page.locator(sel_plik)
+        for k in range(przyciski.count()):
+            b = przyciski.nth(k)
+            etyk = (b.get_attribute("aria-label") or "")
+            nazwa = etyk[len("Pobierz plik"):].strip()
+            cel = tmp / f"{k:02d}.pdf"
+            try:
+                _pobierz(b, cel, nazwa or f"plik {k + 1}")
+                pobrane.append((nazwa, cel))
+            except Exception as e:  # nie przerywaj — reszta plików czeka na jednorazowej stronie
+                print(f"  ! Nie pobrałem {nazwa or k + 1}: {e}")
+                _dump(page, f"download-fail-{k + 1}")
+        for src, out, traf in zip(pdfs, outs, _dopasuj(pdfs, pobrane)):
+            if traf is None:
+                print(f"  ! Nie dopasowałem podpisanego pliku do {src.name} — "
+                      f"pobrane zostały w {tmp}")
+                continue
+            traf.replace(out)
+            print(f"✓ Podpisany PDF: {out}  ({out.stat().st_size} B)")
+            wyniki.append(out)
+        if not any(tmp.iterdir()):
+            try:
+                tmp.rmdir()
+            except OSError:
+                pass
+        if len(wyniki) != len(pdfs):
+            raise RuntimeError(
+                f"Pobrano i dopasowano {len(wyniki)} z {len(pdfs)} plików — sprawdź {tmp}.")
 
     # Wyświetl użytkownikowi do akceptacji (otwiera podgląd PDF na macOS)
     if open_result and sys.platform != "darwin":
         print("  (podgląd: na Decku otwórz plik w KOReaderze; xdg-open w trybie gry jest niewidoczny)")
     elif open_result:
         try:
-            subprocess.run(["open", str(out_path)], timeout=10, check=False)
+            subprocess.run(["open", *map(str, wyniki)], timeout=10, check=False)
             print("  (otwarto podgląd do akceptacji)")
         except Exception as e:
             print(f"  (nie udało się otworzyć podglądu: {e})")
 
-    return out_path
+    return wyniki

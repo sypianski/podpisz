@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .browser import open_context
-from .podpis import SIGN_X_MM_DEFAULT, SIGN_Y_MM_DEFAULT, resume, sign
+from .podpis import MAX_PLIKOW, resume, sign
 
 
 def _inne_przebiegi() -> list[str]:
@@ -30,9 +30,11 @@ def _inne_przebiegi() -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="podpisz",
-        description="Podpisuje PDF na podpis.gov.pl (podpis zaufany, mObywatel).",
+        description="Podpisuje PDF na podpis.gov.pl (podpis zaufany, mObywatel). "
+                    f"Do {MAX_PLIKOW} plików naraz: jeden upload, stempel w każdym, jeden kod QR.",
     )
-    parser.add_argument("plik", type=Path, nargs="?", help="PDF do podpisania")
+    parser.add_argument("pliki", type=Path, nargs="*", metavar="plik.pdf",
+                        help=f"PDF(-y) do podpisania (1–{MAX_PLIKOW})")
     parser.add_argument(
         "--x",
         type=float,
@@ -57,7 +59,7 @@ def main() -> None:
         type=Path,
         default=None,
         metavar="PLIK.pdf",
-        help="Ścieżka wyjściowa (domyślnie <nazwa>_podpisany.pdf obok źródła)",
+        help="Ścieżka wyjściowa, tylko dla jednego pliku (domyślnie <nazwa>_podpisany.pdf obok źródła)",
     )
     parser.add_argument(
         "--no-open",
@@ -106,6 +108,26 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if not args.login:
+        if not args.pliki:
+            parser.error("podaj plik PDF do podpisania")
+        if len(args.pliki) > MAX_PLIKOW:
+            print(f"Błąd: podpis.gov.pl przyjmuje najwyżej {MAX_PLIKOW} plików w jednej sesji "
+                  f"(podano {len(args.pliki)}). Podziel na paczki po {MAX_PLIKOW}.", file=sys.stderr)
+            sys.exit(1)
+        brak = [str(f) for f in args.pliki if not f.exists()]
+        if brak:
+            print(f"Błąd: nie ma pliku: {', '.join(brak)}", file=sys.stderr)
+            sys.exit(1)
+        nazwy = [f.name for f in args.pliki]
+        if len(set(nazwy)) != len(nazwy):
+            print(f"Błąd: powtarzające się nazwy plików {nazwy} — strona rozróżnia pliki po nazwie.",
+                  file=sys.stderr)
+            sys.exit(1)
+        if args.out and len(args.pliki) > 1:
+            print("Błąd: --out działa tylko dla jednego pliku.", file=sys.stderr)
+            sys.exit(1)
+
     inne = _inne_przebiegi()
     if inne and not args.force:
         print("Błąd: na tym Chrome działa już inny przebieg podpisz — dwa naraz się psują:", file=sys.stderr)
@@ -135,24 +157,17 @@ def main() -> None:
         ctx.close()
         return
 
-    if not args.plik:
-        print("Błąd: podaj plik PDF do podpisania.", file=sys.stderr)
-        sys.exit(1)
-    if not args.plik.exists():
-        print(f"Błąd: nie ma pliku {args.plik}", file=sys.stderr)
-        sys.exit(1)
-
     if args.wznow:
         signed = resume(
-            args.plik, ctx, dump_dir=args.dump, out_path=args.out,
+            args.pliki, ctx, dump_dir=args.dump, out_path=args.out,
             open_result=not args.no_open,
         )
         ctx.close()
-        print(f"\nGotowe: {signed}")
+        print("\nGotowe: " + ", ".join(map(str, signed)))
         return
 
     signed = sign(
-        pdf_path=args.plik,
+        pdf_paths=args.pliki,
         ctx=ctx,
         sign_x_mm=args.x,
         sign_y_mm=args.y,
@@ -168,7 +183,7 @@ def main() -> None:
         print("\n(tryb --tylko-stempel: Chrome zostaje otwarte na podglądzie)")
         return  # NIE zamykaj ctx — zostaw kartę do oceny
     ctx.close()
-    print(f"\nGotowe: {signed}")
+    print("\nGotowe: " + ", ".join(map(str, signed or [])))
 
 
 if __name__ == "__main__":

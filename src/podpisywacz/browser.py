@@ -90,12 +90,41 @@ def open_context(headless: bool = False, activate: bool = False,
                     + ("" if w_tle else " Czy w Steamie nie działa inna gra (np. mpv)? "
                        "Zamknij ją albo uruchom ręcznie skrót „chromium-podpis”."))
 
-    browser = p.chromium.connect_over_cdp(CDP_URL)
+    # Chrome bez żadnej karty (wszystkie okna zamknięte, proces żyje — macOS)
+    # odrzuca connect_over_cdp: „Browser.setDownloadBehavior: Browser context
+    # management is not supported” (kazus 6.12.2026). Wtedy otwieramy pustą kartę.
+    if not _ma_karte():
+        _nowa_karta()
+    try:
+        browser = p.chromium.connect_over_cdp(CDP_URL)
+    except Exception as e:
+        if "context management is not supported" not in str(e):
+            raise
+        _nowa_karta()
+        browser = p.chromium.connect_over_cdp(CDP_URL)
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
     if activate:
         _activate_chrome()
     return ctx
+
+
+def _ma_karte() -> bool:
+    """Czy przeglądarka na porcie CDP ma choć jedną kartę (target typu page)."""
+    try:
+        resp = urllib.request.urlopen(f"{CDP_URL}/json/list", timeout=2)
+        return any(t.get("type") == "page" for t in json.loads(resp.read()))
+    except Exception:
+        return True  # nie wiemy — niech connect_over_cdp sam rozstrzygnie
+
+
+def _nowa_karta() -> None:
+    try:
+        req = urllib.request.Request(f"{CDP_URL}/json/new?about:blank", method="PUT")
+        urllib.request.urlopen(req, timeout=5).read()
+        time.sleep(0.5)
+    except Exception as e:
+        print(f"  (nie udało się otworzyć pustej karty przez CDP: {e})")
 
 
 def _cdp_browser_name() -> str:
